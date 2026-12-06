@@ -10,9 +10,14 @@ import {
   Sun,
   Moon,
   Shield,
+  Copy,
+  Check,
+  ExternalLink,
+  RefreshCw,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useTheme } from '../context/ThemeContext.tsx';
+import { firebaseConfig } from '../lib/firebase.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 
 type AuthMode = 'signin' | 'signup' | 'reset';
@@ -86,14 +91,18 @@ function GoogleMark() {
 
 export function AuthPortal() {
   const {
+    firebaseUser,
     signInWithGoogle,
     signInWithEmail,
     signUpWithEmail,
     sendPasswordReset,
+    refreshProfile,
+    logout,
     authError,
     clearAuthError,
   } = useAuth();
   const { theme, toggleTheme } = useTheme();
+  const [copiedDomain, setCopiedDomain] = useState(false);
 
   const [mode, setMode] = useState<AuthMode>('signin');
   const [activePillarId, setActivePillarId] = useState<string>(WORKSPACE_PILLARS[0].id);
@@ -204,6 +213,21 @@ export function AuthPortal() {
   };
 
   const displayError = localError || authError;
+  const isUnauthorizedDomainError = Boolean(
+    displayError && displayError.includes('not yet authorized')
+  );
+  const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  const copyCurrentHostname = async () => {
+    if (!currentHostname) return;
+    try {
+      await navigator.clipboard.writeText(currentHostname);
+      setCopiedDomain(true);
+      setTimeout(() => setCopiedDomain(false), 2000);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -399,10 +423,58 @@ export function AuthPortal() {
               {displayError && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2.5 border border-red-200 dark:border-red-900/80 bg-red-50/80 dark:bg-red-950/30 rounded-lg p-3.5 text-xs text-red-700 dark:text-red-300"
+                  className="border border-red-200 dark:border-red-900/80 bg-red-50/80 dark:bg-red-950/30 rounded-lg p-3.5 text-xs text-red-700 dark:text-red-300 space-y-2.5"
                 >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span className="leading-relaxed">{displayError}</span>
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{displayError}</span>
+                  </div>
+
+                  {isUnauthorizedDomainError && currentHostname && (
+                    <div className="pl-6 flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={copyCurrentHostname}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 text-red-800 dark:text-red-200 font-medium hover:bg-red-100/60 dark:hover:bg-red-900/40"
+                      >
+                        {copiedDomain ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedDomain ? 'Copied domain' : `Copy "${currentHostname}"`}</span>
+                      </button>
+                      <a
+                        href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-red-700 text-white font-medium hover:bg-red-800"
+                      >
+                        <span>Open Firebase Authorized Domains</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  )}
+
+                  {firebaseUser && !isUnauthorizedDomainError && (
+                    <div className="pl-6 flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => void refreshProfile()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 text-red-800 dark:text-red-200 font-medium hover:bg-red-100/60 dark:hover:bg-red-900/40"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry Workspace Sync</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void logout()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-red-700 dark:text-red-300 underline underline-offset-2"
+                      >
+                        <span>Switch Google Account</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

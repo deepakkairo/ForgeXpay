@@ -26,6 +26,7 @@ export async function apiRequest<T = unknown>(
     method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     body?: unknown;
     headers?: Record<string, string>;
+    forceRefreshToken?: boolean;
   } = {}
 ): Promise<T> {
   const user = auth.currentUser;
@@ -35,17 +36,26 @@ export async function apiRequest<T = unknown>(
   };
 
   if (user) {
-    const token = await user.getIdToken();
+    const token = await user.getIdToken(Boolean(options.forceRefreshToken));
     headers.Authorization = `Bearer ${token}`;
   } else if (appSessionToken) {
     headers.Authorization = `Bearer ${appSessionToken}`;
   }
 
-  const res = await fetch(`/api/v1${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/v1${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    throw new ApiError(
+      'Unable to reach backend API server.',
+      503,
+      'NETWORK_ERROR'
+    );
+  }
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.toLowerCase().includes('application/json')) {

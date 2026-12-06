@@ -2,6 +2,8 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import {
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   updateProfile,
@@ -100,9 +102,13 @@ function formatFirebaseAuthError(err: unknown): string {
     case 'auth/too-many-requests':
       return 'Too many unsuccessful attempts. Please wait a few minutes and try again.';
     case 'auth/popup-closed-by-user':
-      return 'Google sign-in window was closed before completing authentication.';
+      return 'Google sign-in window was closed before completing authentication. Click Continue with Google to try again.';
+    case 'auth/cancelled-popup-request':
+      return 'A Google sign-in window is already open. Complete or close it and try again.';
     case 'auth/popup-blocked':
-      return 'Your browser blocked the sign-in popup. Allow popups for this site and try again.';
+      return 'Your browser blocked the Google sign-in popup. Allow popups for this site (or open the app in a new tab) and try again.';
+    case 'auth/internal-error':
+      return 'Google sign-in could not complete in this browser window. Allow popups and third-party cookies for accounts.google.com, or open the app in a new tab.';
     case 'auth/unauthorized-domain': {
       const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
       return `Google sign-in is not yet authorized for "${host}". Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains, or sign in with your email and password below.`;
@@ -112,12 +118,35 @@ function formatFirebaseAuthError(err: unknown): string {
     case 'auth/user-disabled':
       return 'This account has been disabled.';
     case 'auth/operation-not-allowed':
-      return 'Firebase Email/Password sign-in is disabled in Firebase Console. Sign in via workspace email/password or Google.';
+      return 'This sign-in provider is not enabled in Firebase Console. Enable Google Sign-In (or use email/password) in Firebase Authentication settings.';
     case 'auth/network-request-failed':
-      return 'Network connection failed while contacting the authentication service.';
+      return 'Network connection failed while contacting Google authentication.';
     default:
       return err instanceof Error ? err.message : 'Authentication could not be completed.';
   }
+}
+
+function buildFirebaseFallbackProfile(fbUser: FirebaseUser): BackendProfilePayload {
+  const email = (fbUser.email || '').trim().toLowerCase();
+  const isGoogle = fbUser.providerData?.some((p) => p.providerId === 'google.com');
+  const isPrimaryAdmin = Boolean(
+    (fbUser.emailVerified || isGoogle) && email === 'deepakkairoy7gmska@gmail.com'
+  );
+  return {
+    user: {
+      id: `fb_${fbUser.uid}`,
+      uid: fbUser.uid,
+      email,
+      displayName: fbUser.displayName || email.split('@')[0] || 'User',
+      photoUrl: fbUser.photoURL || null,
+      roles: isPrimaryAdmin ? ['SUPER_ADMIN'] : ['CLIENT'],
+      mfaEnabled: false,
+      lastReauthAt: null,
+    },
+    unreadNotifications: 0,
+    activeReceivingConfigured: false,
+    activeReceivingSummary: null,
+  };
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -132,6 +161,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const signingUpRef = useRef(false);
+  const profileSyncInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
 
@@ -147,46 +177,79 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loadBackendProfile = useCallback(
     async (fbUserOverride?: FirebaseUser | null) => {
-      try {
-        const data = await apiRequest<BackendProfilePayload>('/me');
-        applyProfilePayload(data);
-      } catch (err) {
-        const currentFb = fbUserOverride ?? auth.currentUser;
-        if (
-          currentFb &&
-          err instanceof ApiError &&
-          (err.code === 'STATIC_HOST_NO_API' || err.status === 404)
-        ) {
-          const email = (currentFb.email || '').trim().toLowerCase();
-          const isPrimaryAdmin = Boolean(
-            currentFb.emailVerified && email === 'deepakkairoy7gmska@gmail.com'
-          );
-          applyProfilePayload({
-            user: {
-              id: `fb_${currentFb.uid}`,
-              uid: currentFb.uid,
-              email,
-              displayName: currentFb.displayName || email.split('@')[0] || 'User',
-              photoUrl: currentFb.photoURL || null,
-              roles: isPrimaryAdmin ? ['SUPER_ADMIN'] : ['CLIENT'],
-              mfaEnabled: false,
-              lastReauthAt: null,
-            },
-            unreadNotifications: 0,
-            activeReceivingConfigured: false,
-            activeReceivingSummary: null,
-          });
-          return;
-        }
-        console.error('Failed to sync profile:', err);
-        setAuthError(err instanceof Error ? err.message : 'Unable to load session profile.');
+      const currentFb = fbUserOverride ?? auth.currentUser;
+      const syncUid = currentFb?.uid ?? '__session__';
+
+      if (profileSyncInFlightRef.current?.uid === syncUid) {
+        return profileSyncInFlightRef.current.promise;
       }
+
+      const task = (async () => {
+        try {
+          const data = await apiRequest<BackendProfilePayload>('/me');
+          applyProfilePayload(data);
+        } catch (err) {
+          if (currentFb && err instanceof ApiError && err.status === 401) {
+            try {
+              const refreshed = await apiRequest<BackendProfilePayload>('/me', {
+                forceRefreshToken: true,
+              });
+              applyProfilePayload(refreshed);
+              return;
+            } catch (retryErr) {
+              err = retryErr;
+            }
+          }
+
+          if (
+            currentFb &&
+            err instanceof ApiError &&
+            (err.code === 'STATIC_HOST_NO_API' ||
+              err.code === 'NETWORK_ERROR' ||
+              err.status === 404 ||
+              err.status >= 500)
+          ) {
+            applyProfilePayload(buildFirebaseFallbackProfile(currentFb));
+            return;
+          }
+
+          console.error('Failed to sync profile:', err);
+          setAuthError(err instanceof Error ? err.message : 'Unable to load session profile.');
+        } finally {
+          if (profileSyncInFlightRef.current?.uid === syncUid) {
+            profileSyncInFlightRef.current = null;
+          }
+        }
+      })();
+
+      profileSyncInFlightRef.current = { uid: syncUid, promise: task };
+      return task;
     },
     [applyProfilePayload]
   );
 
   useEffect(() => {
+    let active = true;
+
+    void getRedirectResult(auth)
+      .then(async (result) => {
+        if (!active || !result?.user) return;
+        setFirebaseUser(result.user);
+        setAppSessionToken(null);
+        if (result.user.emailVerified) {
+          void syncUserToForgexpay(result.user).catch((err) => {
+            console.warn('ForgexPay Firestore profile sync warning:', err);
+          });
+        }
+        await loadBackendProfile(result.user);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setAuthError(formatFirebaseAuthError(err));
+      });
+
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!active) return;
       setFirebaseUser(fbUser);
       if (fbUser) {
         setAppSessionToken(null);
@@ -207,17 +270,41 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUnreadNotifications(0);
         setActiveReceivingSummary(null);
       }
-      setLoading(false);
+      if (active) setLoading(false);
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [loadBackendProfile]);
 
   const signInWithGoogle = async () => {
     setAuthError(null);
     setAppSessionToken(null);
     try {
-      await signInWithPopup(auth, googleAuthProvider);
+      const cred = await signInWithPopup(auth, googleAuthProvider);
+      setFirebaseUser(cred.user);
+      if (cred.user.emailVerified) {
+        void syncUserToForgexpay(cred.user).catch((err) => {
+          console.warn('ForgexPay Firestore profile sync warning:', err);
+        });
+      }
+      await loadBackendProfile(cred.user);
     } catch (err: unknown) {
+      const code = getFirebaseErrorCode(err);
+      const isTopLevelWindow = typeof window !== 'undefined' && window.self === window.top;
+      if (
+        isTopLevelWindow &&
+        (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+      ) {
+        try {
+          await signInWithRedirect(auth, googleAuthProvider);
+          return;
+        } catch (redirectErr: unknown) {
+          setAuthError(formatFirebaseAuthError(redirectErr));
+          return;
+        }
+      }
       setAuthError(formatFirebaseAuthError(err));
     }
   };
@@ -357,7 +444,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     setAppSessionToken(null);
-    if (firebaseUser) {
+    if (firebaseUser || auth.currentUser) {
       await signOut(auth);
     }
     setProfile(null);
@@ -366,6 +453,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUnreadNotifications(0);
     setActiveReceivingConfigured(false);
     setActiveReceivingSummary(null);
+    setAuthError(null);
   };
 
   const hasAnyRole = useCallback(

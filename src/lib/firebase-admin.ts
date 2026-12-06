@@ -44,9 +44,11 @@ function resolveFirebaseProjectId(): string {
   );
 }
 
+export const firebaseProjectId = resolveFirebaseProjectId();
+
 if (!getApps().length) {
   initializeApp({
-    projectId: resolveFirebaseProjectId(),
+    projectId: firebaseProjectId,
   });
 }
 

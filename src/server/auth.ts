@@ -1,6 +1,7 @@
+import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { eq, sql, and } from 'drizzle-orm';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { adminAuth, firebaseProjectId } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import {
   users,
@@ -63,7 +64,16 @@ export function rateLimit(windowMs: number, maxRequests: number) {
   };
 }
 
-export async function ensureUserRoles(userId: string): Promise<RoleCode[]> {
+const BOOTSTRAP_ADMIN_EMAIL = (
+  process.env.BOOTSTRAP_ADMIN_EMAIL || 'deepakkairoy7gmska@gmail.com'
+)
+  .trim()
+  .toLowerCase();
+
+export async function ensureUserRoles(
+  userId: string,
+  options?: { email?: string; emailVerified?: boolean }
+): Promise<RoleCode[]> {
   await ensureSystemBootstrapped();
 
   let assigned = await db
@@ -71,6 +81,26 @@ export async function ensureUserRoles(userId: string): Promise<RoleCode[]> {
     .from(userRoleAssignments)
     .innerJoin(roles, eq(userRoleAssignments.roleId, roles.id))
     .where(eq(userRoleAssignments.userId, userId));
+
+  const isVerifiedOwner =
+    Boolean(options?.emailVerified) &&
+    Boolean(options?.email) &&
+    options!.email!.trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL;
+
+  if (isVerifiedOwner && !assigned.some((r) => r.code === 'SUPER_ADMIN')) {
+    const [superAdminRole] = await db
+      .select()
+      .from(roles)
+      .where(eq(roles.code, 'SUPER_ADMIN'))
+      .limit(1);
+    if (superAdminRole) {
+      await db
+        .insert(userRoleAssignments)
+        .values({ userId, roleId: superAdminRole.id })
+        .onConflictDoNothing();
+      assigned = [...assigned, { code: 'SUPER_ADMIN' }];
+    }
+  }
 
   // If this user has no roles yet: assign SUPER_ADMIN if no SUPER_ADMIN exists yet, else CLIENT
   if (assigned.length === 0) {
@@ -127,12 +157,134 @@ export function buildAuthenticatedUser(
   };
 }
 
+const FIREBASE_JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+let cachedJwks: { keys: Array<crypto.JsonWebKey & { kid?: string }>; expiresAtMs: number } | null =
+  null;
+
+async function fetchFirebaseJwks(): Promise<Array<crypto.JsonWebKey & { kid?: string }>> {
+  if (cachedJwks && Date.now() < cachedJwks.expiresAtMs) {
+    return cachedJwks.keys;
+  }
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Firebase JWKS (${res.status})`);
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  const body = (await res.json()) as { keys?: Array<crypto.JsonWebKey & { kid?: string }> };
+  const keys = Array.isArray(body.keys) ? body.keys : [];
+  cachedJwks = {
+    keys,
+    expiresAtMs: Date.now() + Math.max(60, maxAgeSec) * 1000,
+  };
+  return keys;
+}
+
+async function verifyFirebaseIdTokenWithJwks(token: string): Promise<{
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+  picture?: string;
+  firebase?: { sign_in_provider?: string };
+}> {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed JWT token.');
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Invalid Firebase JWT header.');
+  }
+
+  let keys = await fetchFirebaseJwks();
+  let jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    cachedJwks = null;
+    keys = await fetchFirebaseJwks();
+    jwk = keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) {
+    throw new Error('Matching Firebase public key not found.');
+  }
+
+  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const isValid = crypto.verify(
+    'RSA-SHA256',
+    Buffer.from(`${headerB64}.${payloadB64}`),
+    publicKey,
+    Buffer.from(sigB64, 'base64url')
+  );
+  if (!isValid) {
+    throw new Error('Invalid Firebase JWT signature.');
+  }
+
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+    picture?: string;
+    firebase?: { sign_in_provider?: string };
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== firebaseProjectId) {
+    throw new Error('Firebase ID token audience mismatch.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${firebaseProjectId}`) {
+    throw new Error('Firebase ID token issuer mismatch.');
+  }
+  if (typeof payload.sub !== 'string' || payload.sub.length === 0 || payload.sub.length > 128) {
+    throw new Error('Firebase ID token missing subject.');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec - 60) {
+    throw new Error('Firebase ID token expired.');
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+    throw new Error('Firebase ID token issued-at invalid.');
+  }
+  if (typeof payload.auth_time === 'number' && payload.auth_time > nowSec + 300) {
+    throw new Error('Firebase ID token auth_time invalid.');
+  }
+
+  return {
+    uid: payload.sub,
+    email: payload.email,
+    email_verified: payload.email_verified,
+    name: payload.name,
+    picture: payload.picture,
+    firebase: payload.firebase,
+  };
+}
+
+async function verifyFirebaseIdTokenRobust(token: string) {
+  try {
+    return await adminAuth.verifyIdToken(token);
+  } catch (adminErr) {
+    return await verifyFirebaseIdTokenWithJwks(token).catch(() => {
+      throw adminErr;
+    });
+  }
+}
+
 async function syncUserAndRoles(
   uid: string,
   email: string,
   displayName: string,
   photoUrl: string | null,
-  options?: { linkByEmail?: boolean }
+  options?: { linkByEmail?: boolean; emailVerified?: boolean }
 ): Promise<AuthenticatedUser> {
   await ensureSystemBootstrapped();
 
@@ -198,7 +350,10 @@ async function syncUserAndRoles(
     dbUser = updated[0];
   }
 
-  const userRoles = await ensureUserRoles(dbUser.id);
+  const userRoles = await ensureUserRoles(dbUser.id, {
+    email: normalizedEmail,
+    emailVerified: options?.emailVerified,
+  });
   return buildAuthenticatedUser(dbUser, userRoles);
 }
 
@@ -225,7 +380,7 @@ export async function requireUserAuth(req: AuthRequest, res: Response, next: Nex
       if (!dbUser || dbUser.status !== 'ACTIVE') {
         return res.status(401).json({ error: 'Account session is no longer active.', code: 'AUTH_INVALID' });
       }
-      const userRoles = await ensureUserRoles(dbUser.id);
+      const userRoles = await ensureUserRoles(dbUser.id, { email: dbUser.email });
       req.authUser = buildAuthenticatedUser(dbUser, userRoles);
       return next();
     } catch (err) {
@@ -236,16 +391,19 @@ export async function requireUserAuth(req: AuthRequest, res: Response, next: Nex
 
   // 2. Otherwise verify Firebase ID token (three-part JWT)
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    const decoded = await verifyFirebaseIdTokenRobust(token);
     if (!decoded.email) {
       return res.status(401).json({ error: 'Authenticated account must include an email address.' });
     }
+    const emailVerified = Boolean(
+      decoded.email_verified || decoded.firebase?.sign_in_provider === 'google.com'
+    );
     req.authUser = await syncUserAndRoles(
       decoded.uid,
       decoded.email,
       decoded.name || decoded.email.split('@')[0],
       decoded.picture || null,
-      { linkByEmail: Boolean(decoded.email_verified) }
+      { linkByEmail: emailVerified, emailVerified }
     );
     return next();
   } catch (err) {
