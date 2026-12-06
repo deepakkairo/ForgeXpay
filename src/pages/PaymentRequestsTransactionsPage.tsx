@@ -13,6 +13,13 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import { apiRequest, createIdempotencyKey } from '../lib/api.ts';
+import { buildUpiDeepLink } from '../lib/upi.ts';
+import {
+  saveQrPaymentRecord,
+  subscribeQrPaymentRecords,
+  updateQrPaymentStatus,
+  type ForgexQrPaymentRecord,
+} from '../lib/forgexpay.ts';
 import { formatInr, formatUtcDateTime, rupeesInputToPaise } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import {
@@ -1029,6 +1036,7 @@ interface TransactionRow {
   verifiedUtr: string | null;
   createdAt: string;
   verifiedAt: string | null;
+  expiresAt?: string | null;
 }
 
 export function TransactionsPage() {
@@ -1459,23 +1467,43 @@ export function TransactionsPage() {
 
 /**
  * Dedicated UPI QR Code Manager Page:
- * Combines live generated QR attempt records from the backend with an interactive UPI QR preview studio.
+ * Lets users enter an INR amount and click "Generate QR Code" for a 10-minute timed UPI QR,
+ * persisted to the forgexpay Firestore database alongside backend payment attempt QR records.
  */
+interface TimedQrItem {
+  id: string;
+  vpa: string;
+  payeeName: string;
+  amountPaise: number;
+  amountRupees: string;
+  transactionId: string;
+  note: string;
+  upiUri: string;
+  expiresAtMs: number;
+  persistedInFirebase: boolean;
+}
+
+const QR_VALIDITY_MINUTES = 10;
+
 export function UpiQrManagerPage() {
-  const { activeReceivingSummary } = useAuth();
+  const { activeReceivingSummary, firebaseUser, isSandboxSession } = useAuth();
   const [attempts, setAttempts] = useState<TransactionRow[]>([]);
+  const [firebaseQrs, setFirebaseQrs] = useState<ForgexQrPaymentRecord[]>([]);
+  const [localTimedQrs, setLocalTimedQrs] = useState<TimedQrItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [generatorError, setGeneratorError] = useState<string | null>(null);
   const [selectedAttempt, setSelectedAttempt] = useState<TransactionRow | null>(null);
+  const [activeGeneratedQr, setActiveGeneratedQr] = useState<TimedQrItem | null>(null);
   const [fallbackVpa, setFallbackVpa] = useState('');
   const [fallbackPayee, setFallbackPayee] = useState('ForgeX 4XPay');
 
-  // Interactive custom preview inputs when inspecting or composing a QR
+  // Amount-first timed QR generator inputs
   const [customVpa, setCustomVpa] = useState('');
   const [customPayee, setCustomPayee] = useState('ForgeX 4XPay');
-  const [customAmount, setCustomAmount] = useState('5000.00');
-  const [customRef, setCustomRef] = useState('FXPAY-PREVIEW-001');
+  const [customAmount, setCustomAmount] = useState('');
   const [customNote, setCustomNote] = useState('ForgeX 4XPay UPI Payment');
+  const [generating, setGenerating] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1505,6 +1533,125 @@ export function UpiQrManagerPage() {
     load();
   }, [load]);
 
+  useEffect(() => {
+    if (!firebaseUser || isSandboxSession) {
+      setFirebaseQrs([]);
+      return;
+    }
+    const unsub = subscribeQrPaymentRecords(
+      firebaseUser.uid,
+      (items) => setFirebaseQrs(items),
+      (err) => console.warn('QR subscription warning:', err.message)
+    );
+    return () => unsub();
+  }, [firebaseUser, isSandboxSession]);
+
+  // Mark expired active Firestore QR records automatically
+  useEffect(() => {
+    if (!activeGeneratedQr?.persistedInFirebase) return;
+    const msLeft = activeGeneratedQr.expiresAtMs - Date.now();
+    if (msLeft <= 0) {
+      void updateQrPaymentStatus(activeGeneratedQr.id, 'EXPIRED').catch(() => undefined);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void updateQrPaymentStatus(activeGeneratedQr.id, 'EXPIRED').catch(() => undefined);
+    }, msLeft + 250);
+    return () => window.clearTimeout(timer);
+  }, [activeGeneratedQr]);
+
+  const handleGenerateTimedQr = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setGeneratorError(null);
+
+    let amountPaise = 0;
+    try {
+      amountPaise = rupeesInputToPaise(customAmount);
+    } catch {
+      setGeneratorError('Enter a valid positive amount in INR (e.g. 500 or 1499.50).');
+      return;
+    }
+
+    const vpaToUse = customVpa.trim() || fallbackVpa.trim();
+    const payeeToUse = customPayee.trim() || fallbackPayee.trim() || 'ForgeX 4XPay';
+    const txId = `FXPAY-QR-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+
+    const built = buildUpiDeepLink({
+      vpa: vpaToUse,
+      payeeName: payeeToUse,
+      amountPaise,
+      transactionId: txId,
+      transactionNote: customNote.trim() || `Payment ${txId}`,
+    });
+
+    if (!built.uri || !built.normalizedAmountPaise) {
+      const firstErr =
+        built.errors.vpa ||
+        built.errors.amount ||
+        built.errors.payeeName ||
+        'Enter a valid Receiving UPI ID and Amount.';
+      setGeneratorError(firstErr);
+      return;
+    }
+
+    const normalizedRupees = (built.normalizedAmountPaise / 100).toFixed(2);
+    const expiresAtMs = Date.now() + QR_VALIDITY_MINUTES * 60 * 1000;
+    const newItem: TimedQrItem = {
+      id: txId.replace(/[^a-zA-Z0-9_-]/g, '_'),
+      vpa: vpaToUse,
+      payeeName: payeeToUse,
+      amountPaise,
+      amountRupees: normalizedRupees,
+      transactionId: txId,
+      note: customNote.trim() || `Payment ${txId}`,
+      upiUri: built.uri,
+      expiresAtMs,
+      persistedInFirebase: false,
+    };
+
+    setGenerating(true);
+    try {
+      if (firebaseUser && firebaseUser.emailVerified && !isSandboxSession) {
+        const saved = await saveQrPaymentRecord({
+          transactionId: newItem.transactionId,
+          vpa: newItem.vpa,
+          payeeName: newItem.payeeName,
+          amountPaise: newItem.amountPaise,
+          amountRupees: newItem.amountRupees,
+          note: newItem.note,
+          upiUri: newItem.upiUri,
+          expiresAtMs: newItem.expiresAtMs,
+        });
+        newItem.id = saved.id;
+        newItem.persistedInFirebase = true;
+      } else {
+        setLocalTimedQrs((prev) => [newItem, ...prev].slice(0, 20));
+      }
+      setSelectedAttempt(null);
+      setActiveGeneratedQr(newItem);
+    } catch (err) {
+      setGeneratorError(err instanceof Error ? err.message : 'Unable to generate timed QR code.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const mergedTimedQrs: TimedQrItem[] = useMemo(() => {
+    const cloudMapped: TimedQrItem[] = firebaseQrs.map((q) => ({
+      id: q.id,
+      vpa: q.vpa,
+      payeeName: q.payeeName,
+      amountPaise: q.amountPaise,
+      amountRupees: q.amountRupees,
+      transactionId: q.transactionId,
+      note: q.note || '',
+      upiUri: q.upiUri,
+      expiresAtMs: q.expiresAtMs,
+      persistedInFirebase: true,
+    }));
+    return [...cloudMapped, ...localTimedQrs];
+  }, [firebaseQrs, localTimedQrs]);
+
   const previewTarget = selectedAttempt
     ? {
         vpa: selectedAttempt.receivingUpiSnapshot || fallbackVpa,
@@ -1513,176 +1660,264 @@ export function UpiQrManagerPage() {
         transactionId: selectedAttempt.paymentRef,
         transactionNote: `${selectedAttempt.paymentRef} ${selectedAttempt.projectName}`.slice(0, 80),
         contextLabel: `${selectedAttempt.customerName} · ${selectedAttempt.status}`,
+        expiresAtMs: selectedAttempt.expiresAt ? new Date(selectedAttempt.expiresAt).getTime() : null,
       }
-    : {
-        vpa: customVpa,
-        payeeName: customPayee,
-        amountRupees: customAmount,
-        transactionId: customRef,
-        transactionNote: customNote,
-        contextLabel: 'UPI QR Preview Studio',
-      };
+    : activeGeneratedQr
+      ? {
+          vpa: activeGeneratedQr.vpa,
+          payeeName: activeGeneratedQr.payeeName,
+          amountPaise: activeGeneratedQr.amountPaise,
+          transactionId: activeGeneratedQr.transactionId,
+          transactionNote: activeGeneratedQr.note,
+          contextLabel: activeGeneratedQr.persistedInFirebase
+            ? '10-Min Timed QR · Synced in forgexpay'
+            : '10-Min Timed QR Code',
+          expiresAtMs: activeGeneratedQr.expiresAtMs,
+          onRegenerate: () => void handleGenerateTimedQr(),
+        }
+      : null;
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="UPI QR Code Manager"
-        description="Inspect payment attempt QR codes with clean scan margins. Generated QR status never replaces bank verification."
+        title="UPI QR Code Generator (10-Min Validity)"
+        description="Enter the payment amount and generate a time-bound UPI QR code valid strictly for 10 minutes."
       />
 
       <AlertBanner
         tone="info"
-        message="A generated UPI QR code represents an initiated payment attempt. Funds are marked Verified only after Finance HQ confirms bank settlement."
+        message="Each generated QR code expires automatically after 10 minutes so old payment links never stay valid indefinitely. Funds are marked Verified only after bank settlement confirmation."
       />
 
       {error && <AlertBanner tone="error" message={error} />}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Generated QR Library */}
-        <div className="lg:col-span-7 border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1424] rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Payment QR Records
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Select any payment attempt to inspect or download its scannable QR.
-              </p>
-            </div>
-            {selectedAttempt && (
-              <button
-                type="button"
-                onClick={() => setSelectedAttempt(null)}
-                className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
-              >
-                Switch to Custom Studio
-              </button>
-            )}
-          </div>
-
-          {loading ? (
-            <div className="p-4">
-              <SkeletonRows rows={4} />
-            </div>
-          ) : attempts.length === 0 ? (
-            <div className="p-6">
-              <EmptyState
-                icon={QrCode}
-                title="No payment attempt QR records yet"
-                description="Use Payment Requests to generate a unique Payment ID and UPI QR, or test formatting in the right-hand QR Studio."
-              />
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[540px] overflow-y-auto">
-              {attempts.map((a) => {
-                const active = selectedAttempt?.id === a.id;
-                return (
-                  <button
-                    key={a.id}
-                    type="button"
-                    onClick={() => setSelectedAttempt(a)}
-                    className={`w-full text-left px-5 py-4 flex items-center justify-between gap-4 transition-colors ${
-                      active
-                        ? 'bg-indigo-50/60 dark:bg-indigo-950/30'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          {a.paymentRef}
-                        </span>
-                        <span className="text-[11px] font-mono text-slate-500">
-                          {a.invoiceRef}
-                        </span>
-                      </div>
-                      <div className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
-                        {a.customerName} · {formatUtcDateTime(a.createdAt)}
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="font-mono tabular-nums text-xs font-bold text-slate-900 dark:text-slate-100">
-                        {formatInr(a.expectedAmountPaise)}
-                      </div>
-                      <div className="mt-1">
-                        <StatusBadge status={a.status} />
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Right: Scannable QR Preview Panel */}
-        <div className="lg:col-span-5 space-y-4">
-          {!selectedAttempt && (
-            <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1424] rounded-xl p-5 space-y-3 text-xs">
-              <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                <span>Custom QR Studio Parameters</span>
+        {/* Left: Generator Form + QR History */}
+        <div className="lg:col-span-7 space-y-6">
+          {/* Amount-First 10-Min QR Generator Form */}
+          <form
+            onSubmit={handleGenerateTimedQr}
+            className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1424] rounded-xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-slate-100">
+                <QrCode className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Generate 10-Minute UPI QR Code</span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                    Receiving VPA
-                  </label>
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/50">
+                <Clock className="w-3 h-3" />
+                10m expiry
+              </span>
+            </div>
+
+            {generatorError && <AlertBanner tone="error" message={generatorError} />}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Amount to Collect (INR) *
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 font-mono text-sm font-semibold text-slate-500">
+                    ₹
+                  </span>
                   <input
-                    type="text"
-                    value={customVpa}
-                    onChange={(e) => setCustomVpa(e.target.value)}
-                    placeholder="merchant@bank"
-                    className="forge-input w-full h-9 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                    Amount (INR)
-                  </label>
-                  <input
-                    type="text"
+                    type="number"
+                    min="1"
+                    step="0.01"
+                    required
                     value={customAmount}
                     onChange={(e) => setCustomAmount(e.target.value)}
-                    className="forge-input w-full h-9 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                    Payee Name
-                  </label>
-                  <input
-                    type="text"
-                    value={customPayee}
-                    onChange={(e) => setCustomPayee(e.target.value)}
-                    className="forge-input w-full h-9 px-2.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                    Reference ID
-                  </label>
-                  <input
-                    type="text"
-                    value={customRef}
-                    onChange={(e) => setCustomRef(e.target.value)}
-                    className="forge-input w-full h-9 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                    placeholder="Enter amount (e.g. 1500)"
+                    className="forge-input w-full h-11 pl-7 pr-3 text-base font-mono font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
                 </div>
               </div>
+
               <div>
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">Note</label>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Receiving UPI ID (VPA) *
+                </label>
                 <input
                   type="text"
+                  required
+                  value={customVpa}
+                  onChange={(e) => setCustomVpa(e.target.value)}
+                  placeholder="merchant@bank"
+                  className="forge-input w-full h-9 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Payee Name
+                </label>
+                <input
+                  type="text"
+                  value={customPayee}
+                  onChange={(e) => setCustomPayee(e.target.value)}
+                  placeholder="ForgeX 4XPay"
+                  className="forge-input w-full h-9 px-2.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Payment Note (optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
                   value={customNote}
                   onChange={(e) => setCustomNote(e.target.value)}
+                  placeholder="Invoice or milestone reference"
                   className="forge-input w-full h-9 px-2.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                 />
               </div>
             </div>
-          )}
 
-          <UpiDeepLinkQrCard {...previewTarget} />
+            <button
+              type="submit"
+              disabled={generating}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>{generating ? 'Generating QR Code...' : 'Generate QR Code (Valid for 10 mins)'}</span>
+            </button>
+          </form>
+
+          {/* Generated Timed QR History + Backend Payment QR Records */}
+          <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1424] rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Generated &amp; Payment QR Records
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Select any record below to view its live validity timer or QR code.
+                </p>
+              </div>
+            </div>
+
+            {mergedTimedQrs.length > 0 && (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 border-b border-slate-200 dark:border-slate-800">
+                {mergedTimedQrs.map((q) => {
+                  const expired = Date.now() >= q.expiresAtMs;
+                  const active = !selectedAttempt && activeGeneratedQr?.id === q.id;
+                  return (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedAttempt(null);
+                        setActiveGeneratedQr(q);
+                      }}
+                      className={`w-full text-left px-5 py-3.5 flex items-center justify-between gap-4 transition-colors ${
+                        active
+                          ? 'bg-indigo-50/60 dark:bg-indigo-950/30'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {q.transactionId}
+                          </span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                            {q.persistedInFirebase ? 'forgexpay cloud' : '10m session'}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {q.vpa} · Expires {new Date(q.expiresAtMs).toLocaleTimeString()}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="font-mono tabular-nums text-xs font-bold text-slate-900 dark:text-slate-100">
+                          {formatInr(q.amountPaise)}
+                        </div>
+                        <div className="mt-1">
+                          <StatusBadge status={expired ? 'EXPIRED' : 'ACTIVE'} />
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {loading ? (
+              <div className="p-4">
+                <SkeletonRows rows={3} />
+              </div>
+            ) : attempts.length === 0 && mergedTimedQrs.length === 0 ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={QrCode}
+                  title="No QR codes generated yet"
+                  description="Enter an amount above and click Generate QR Code to create a 10-minute valid UPI QR."
+                />
+              </div>
+            ) : attempts.length > 0 ? (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[380px] overflow-y-auto">
+                {attempts.map((a) => {
+                  const active = selectedAttempt?.id === a.id;
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      onClick={() => setSelectedAttempt(a)}
+                      className={`w-full text-left px-5 py-4 flex items-center justify-between gap-4 transition-colors ${
+                        active
+                          ? 'bg-indigo-50/60 dark:bg-indigo-950/30'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {a.paymentRef}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {a.invoiceRef}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                          {a.customerName} · {formatUtcDateTime(a.createdAt)}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="font-mono tabular-nums text-xs font-bold text-slate-900 dark:text-slate-100">
+                          {formatInr(a.expectedAmountPaise)}
+                        </div>
+                        <div className="mt-1">
+                          <StatusBadge status={a.status} />
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Right: Scannable 10-Min Timed QR Preview Panel */}
+        <div className="lg:col-span-5">
+          {previewTarget ? (
+            <UpiDeepLinkQrCard {...previewTarget} />
+          ) : (
+            <div className="border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1424] rounded-xl p-8 flex flex-col items-center justify-center text-center">
+              <div className="w-12 h-12 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-3">
+                <QrCode className="w-6 h-6" />
+              </div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Ready to Generate a 10-Minute QR
+              </h3>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-xs leading-relaxed">
+                Enter the payment amount on the left and click <span className="font-semibold">Generate QR Code</span>. The generated UPI QR will count down and expire automatically after 10 minutes.
+              </p>
+            </div>
+          )}
         </div>
       </div>
     </div>

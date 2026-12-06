@@ -30,6 +30,7 @@ import {
   HelpCircle,
   ChevronDown,
   Shield,
+  Database,
 } from 'lucide-react';
 import { useAuth, RoleCode } from '../context/AuthContext.tsx';
 import { useTheme } from '../context/ThemeContext.tsx';
@@ -63,6 +64,7 @@ export type NavSection =
   | 'audit-logs'
   | 'security-settings'
   | 'system-health'
+  | 'firebase-vault'
   | 'client-portal'
   | 'employee-hq'
   | 'merchant-console';
@@ -196,6 +198,14 @@ export const NAV_ITEMS: NavItem[] = [
     icon: Activity,
     group: 'System',
     roles: ['SUPER_ADMIN', 'FINANCE_ADMIN'],
+  },
+  {
+    id: 'firebase-vault',
+    label: 'Firebase Data & Storage',
+    breadcrumb: 'System / Firebase Cloud Vault (forgexpay)',
+    icon: Database,
+    group: 'System',
+    roles: ['SUPER_ADMIN', 'FINANCE_ADMIN', 'ADMIN_HQ', 'EMPLOYEE', 'CLIENT'],
   },
   {
     id: 'merchant-console',

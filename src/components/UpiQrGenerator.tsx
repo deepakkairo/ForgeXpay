@@ -10,6 +10,7 @@ import {
   FileCode2,
   AlertCircle,
   ShieldCheck,
+  Clock,
 } from 'lucide-react';
 import { buildUpiDeepLink, UpiDeepLinkParams } from '../lib/upi.ts';
 import { formatInr } from '../lib/format.ts';
@@ -26,6 +27,10 @@ export interface UpiDeepLinkQrCardProps extends UpiDeepLinkParams {
   contextLabel?: string;
   /** Optional callback whenever the generated URI changes */
   onUriChange?: (uri: string | null) => void;
+  /** Optional epoch milliseconds timestamp when this QR expires */
+  expiresAtMs?: number | null;
+  /** Optional callback triggered when user clicks regenerate after expiry */
+  onRegenerate?: () => void;
   className?: string;
 }
 
@@ -47,12 +52,34 @@ export function UpiDeepLinkQrCard({
   showActions = true,
   contextLabel,
   onUriChange,
+  expiresAtMs = null,
+  onRegenerate,
   className = '',
 }: UpiDeepLinkQrCardProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [qrSvg, setQrSvg] = useState<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [copiedTarget, setCopiedTarget] = useState<'uri' | 'vpa' | 'tr' | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!expiresAtMs) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [expiresAtMs]);
+
+  const remainingMs = expiresAtMs ? Math.max(0, expiresAtMs - nowMs) : null;
+  const isExpired = expiresAtMs !== null && remainingMs === 0;
+  const remainingFormatted = useMemo(() => {
+    if (remainingMs === null) return null;
+    const totalSec = Math.ceil(remainingMs / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }, [remainingMs]);
 
   const linkResult = useMemo(
     () =>
@@ -185,14 +212,53 @@ export function UpiDeepLinkQrCard({
         </div>
       )}
 
+      {expiresAtMs !== null && (
+        <div
+          className={`mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold ${
+            isExpired
+              ? 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900/50'
+              : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/50'
+          }`}
+        >
+          <Clock className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            {isExpired
+              ? 'QR Expired (10-minute window ended)'
+              : `Valid for ${remainingFormatted} · Expires ${new Date(expiresAtMs).toLocaleTimeString()}`}
+          </span>
+        </div>
+      )}
+
       {/* QR Surface */}
-      <div className="mt-4 bg-white p-3.5 rounded-lg border border-slate-200 shadow-xs">
+      <div className="mt-4 relative bg-white p-3.5 rounded-lg border border-slate-200 shadow-xs">
         {qrDataUrl && linkResult.uri ? (
-          <img
-            src={qrDataUrl}
-            alt={`UPI deep-link QR code for ${transactionId}`}
-            className="w-48 h-48 sm:w-52 sm:h-52 object-contain block"
-          />
+          <>
+            <img
+              src={qrDataUrl}
+              alt={`UPI deep-link QR code for ${transactionId}`}
+              className={`w-48 h-48 sm:w-52 sm:h-52 object-contain block transition-all ${
+                isExpired ? 'blur-sm opacity-25 select-none pointer-events-none' : ''
+              }`}
+            />
+            {isExpired && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-center p-4 bg-white/85 rounded-lg">
+                <Clock className="w-7 h-7 text-red-600 mb-1.5" />
+                <p className="text-xs font-bold text-slate-900">QR Code Expired</p>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  10-minute payment validity ended. Generate a new QR code to accept payment.
+                </p>
+                {onRegenerate && (
+                  <button
+                    type="button"
+                    onClick={onRegenerate}
+                    className="mt-3 px-3 py-1.5 rounded-md bg-slate-900 text-white text-[11px] font-semibold hover:opacity-90"
+                  >
+                    Generate New QR
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         ) : (
           <div className="w-48 h-48 sm:w-52 sm:h-52 flex flex-col items-center justify-center text-center p-4 bg-slate-50 rounded border border-dashed border-slate-300">
             <QrCode className="w-8 h-8 text-slate-400 mb-2" />
@@ -293,7 +359,7 @@ export function UpiDeepLinkQrCard({
       {/* Action Buttons */}
       {showActions && (
         <div className="mt-4 w-full space-y-2">
-          {linkResult.uri ? (
+          {linkResult.uri && !isExpired ? (
             <a
               href={linkResult.uri}
               className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-950 hover:opacity-90 transition-opacity"
@@ -308,14 +374,14 @@ export function UpiDeepLinkQrCard({
               className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-950 opacity-40 cursor-not-allowed"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>Open in UPI App</span>
+              <span>{isExpired ? 'QR Expired' : 'Open in UPI App'}</span>
             </button>
           )}
 
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              disabled={!qrDataUrl}
+              disabled={!qrDataUrl || isExpired}
               onClick={downloadPng}
               className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
             >
@@ -324,7 +390,7 @@ export function UpiDeepLinkQrCard({
             </button>
             <button
               type="button"
-              disabled={!qrSvg}
+              disabled={!qrSvg || isExpired}
               onClick={downloadSvg}
               className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
             >

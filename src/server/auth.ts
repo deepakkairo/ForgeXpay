@@ -1,4 +1,4 @@
-import { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import { eq, sql, and } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
@@ -10,7 +10,7 @@ import {
   connectedApplications,
 } from '../db/schema.ts';
 import { ensureSystemBootstrapped } from './bootstrap.ts';
-import { hashApiKey, decryptSensitive, verifyTotpCode } from './crypto.ts';
+import { hashApiKey, decryptSensitive, verifyTotpCode, verifyUserSessionToken } from './crypto.ts';
 import { recordAuditLog } from './audit.ts';
 
 export type RoleCode = 'SUPER_ADMIN' | 'FINANCE_ADMIN' | 'ADMIN_HQ' | 'EMPLOYEE' | 'CLIENT';
@@ -63,41 +63,14 @@ export function rateLimit(windowMs: number, maxRequests: number) {
   };
 }
 
-async function syncUserAndRoles(
-  uid: string,
-  email: string,
-  displayName: string,
-  photoUrl: string | null
-): Promise<AuthenticatedUser> {
+export async function ensureUserRoles(userId: string): Promise<RoleCode[]> {
   await ensureSystemBootstrapped();
-
-  const upserted = await db
-    .insert(users)
-    .values({
-      uid,
-      email: email.toLowerCase(),
-      displayName: displayName || email.split('@')[0],
-      photoUrl,
-      updatedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: users.uid,
-      set: {
-        email: email.toLowerCase(),
-        displayName: displayName || email.split('@')[0],
-        photoUrl,
-        updatedAt: new Date(),
-      },
-    })
-    .returning();
-
-  const dbUser = upserted[0];
 
   let assigned = await db
     .select({ code: roles.code })
     .from(userRoleAssignments)
     .innerJoin(roles, eq(userRoleAssignments.roleId, roles.id))
-    .where(eq(userRoleAssignments.userId, dbUser.id));
+    .where(eq(userRoleAssignments.userId, userId));
 
   // If this user has no roles yet: assign SUPER_ADMIN if no SUPER_ADMIN exists yet, else CLIENT
   if (assigned.length === 0) {
@@ -119,7 +92,7 @@ async function syncUserAndRoles(
       await db
         .insert(userRoleAssignments)
         .values({
-          userId: dbUser.id,
+          userId,
           roleId: targetRole.id,
         })
         .onConflictDoNothing();
@@ -127,16 +100,106 @@ async function syncUserAndRoles(
     }
   }
 
+  return assigned.map((r) => r.code as RoleCode);
+}
+
+export function buildAuthenticatedUser(
+  dbUser: {
+    id: string;
+    uid: string;
+    email: string;
+    displayName: string;
+    photoUrl: string | null;
+    mfaEnabled: boolean;
+    lastReauthAt: Date | null;
+  },
+  roleCodes: RoleCode[]
+): AuthenticatedUser {
   return {
     id: dbUser.id,
     uid: dbUser.uid,
     email: dbUser.email,
     displayName: dbUser.displayName,
     photoUrl: dbUser.photoUrl,
-    roles: assigned.map((r) => r.code as RoleCode),
+    roles: roleCodes,
     mfaEnabled: dbUser.mfaEnabled,
     lastReauthAt: dbUser.lastReauthAt,
   };
+}
+
+async function syncUserAndRoles(
+  uid: string,
+  email: string,
+  displayName: string,
+  photoUrl: string | null,
+  options?: { linkByEmail?: boolean }
+): Promise<AuthenticatedUser> {
+  await ensureSystemBootstrapped();
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const resolvedName = displayName.trim() || normalizedEmail.split('@')[0];
+
+  const [byUid] = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+  let dbUser = byUid;
+
+  if (!dbUser && options?.linkByEmail) {
+    const [byEmail] = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+    if (byEmail) {
+      const updated = await db
+        .update(users)
+        .set({
+          uid,
+          displayName: byEmail.displayName || resolvedName,
+          photoUrl: photoUrl ?? byEmail.photoUrl,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, byEmail.id))
+        .returning();
+      dbUser = updated[0];
+    }
+  }
+
+  if (!dbUser) {
+    const upserted = await db
+      .insert(users)
+      .values({
+        uid,
+        email: normalizedEmail,
+        displayName: resolvedName,
+        photoUrl,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: users.uid,
+        set: {
+          email: normalizedEmail,
+          displayName: resolvedName,
+          photoUrl,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+    dbUser = upserted[0];
+  } else if (byUid) {
+    const updated = await db
+      .update(users)
+      .set({
+        email: normalizedEmail,
+        displayName: resolvedName,
+        photoUrl,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, byUid.id))
+      .returning();
+    dbUser = updated[0];
+  }
+
+  const userRoles = await ensureUserRoles(dbUser.id);
+  return buildAuthenticatedUser(dbUser, userRoles);
 }
 
 export async function requireUserAuth(req: AuthRequest, res: Response, next: NextFunction) {
@@ -145,6 +208,33 @@ export async function requireUserAuth(req: AuthRequest, res: Response, next: Nex
     return res.status(401).json({ error: 'Authentication required.', code: 'AUTH_MISSING' });
   }
   const token = authHeader.slice('Bearer '.length).trim();
+
+  // 1. Check signed server-issued session token (two dot-separated parts)
+  if (token.split('.').length === 2) {
+    const session = verifyUserSessionToken(token);
+    if (!session) {
+      return res.status(401).json({ error: 'Invalid or expired session token.', code: 'AUTH_INVALID' });
+    }
+    try {
+      const [dbUser] = await db
+        .select()
+        .from(users)
+        .where(and(eq(users.id, session.userId), eq(users.uid, session.uid)))
+        .limit(1);
+
+      if (!dbUser || dbUser.status !== 'ACTIVE') {
+        return res.status(401).json({ error: 'Account session is no longer active.', code: 'AUTH_INVALID' });
+      }
+      const userRoles = await ensureUserRoles(dbUser.id);
+      req.authUser = buildAuthenticatedUser(dbUser, userRoles);
+      return next();
+    } catch (err) {
+      console.error('Session token verification error:', err);
+      return res.status(401).json({ error: 'Unable to validate session.', code: 'AUTH_INVALID' });
+    }
+  }
+
+  // 2. Otherwise verify Firebase ID token (three-part JWT)
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     if (!decoded.email) {
@@ -154,7 +244,8 @@ export async function requireUserAuth(req: AuthRequest, res: Response, next: Nex
       decoded.uid,
       decoded.email,
       decoded.name || decoded.email.split('@')[0],
-      decoded.picture || null
+      decoded.picture || null,
+      { linkByEmail: Boolean(decoded.email_verified) }
     );
     return next();
   } catch (err) {

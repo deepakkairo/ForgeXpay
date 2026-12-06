@@ -1,0 +1,343 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated ForgeX 4XPay user summary document without sensitive PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["SUPER_ADMIN", "FINANCE_ADMIN", "ADMIN_HQ", "EMPLOYEE", "CLIENT"],
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated user PII and merchant UPI settings stored in a private subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "businessName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "defaultVpa": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator lookup registry.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "QrPaymentRecord": {
+      "title": "QrPaymentRecord",
+      "description": "10-minute timed UPI QR payment link persisted in the forgexpay Firestore database.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "transactionId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._\\-]+$",
+          "minLength": 4,
+          "maxLength": 64
+        },
+        "vpa": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "payeeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "amountPaise": {
+          "type": "number"
+        },
+        "amountRupees": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "upiUri": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 512
+        },
+        "validityMinutes": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "PAID_REPORTED", "VERIFIED", "EXPIRED", "CANCELLED"],
+          "maxLength": 32
+        },
+        "reportedUtr": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "expiresAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "transactionId",
+        "vpa",
+        "payeeName",
+        "amountPaise",
+        "amountRupees",
+        "upiUri",
+        "validityMinutes",
+        "status",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PaymentLedgerRecord": {
+      "title": "PaymentLedgerRecord",
+      "description": "Business record (customer, invoice, payment, receipt, or note) stored in the forgexpay Firestore database.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "recordType": {
+          "type": "string",
+          "enum": [
+            "CUSTOMER",
+            "PROJECT",
+            "INVOICE",
+            "PAYMENT_REQUEST",
+            "PAYMENT_ATTEMPT",
+            "RECEIPT",
+            "DISPUTE",
+            "BANK_ACCOUNT",
+            "NOTE"
+          ],
+          "maxLength": 32
+        },
+        "referenceCode": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._\\-]+$",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "counterpartyName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "amountPaise": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["DRAFT", "ACTIVE", "PENDING", "VERIFIED", "SETTLED", "EXPIRED", "DISPUTED", "ARCHIVED"],
+          "maxLength": 32
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "attachmentUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "attachmentPath": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "recordType",
+        "referenceCode",
+        "title",
+        "amountPaise",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StorageFileRecord": {
+      "title": "StorageFileRecord",
+      "description": "Metadata document indexing a file uploaded to Firebase Storage under forgexpay/.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "category": {
+          "type": "string",
+          "enum": ["RECEIPT", "PAYMENT_PROOF", "BANK_STATEMENT", "INVOICE_PDF", "DOCUMENT"],
+          "maxLength": 32
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "contentType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "storagePath": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 512
+        },
+        "downloadUrl": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 1024
+        },
+        "relatedRef": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "category",
+        "fileName",
+        "contentType",
+        "sizeBytes",
+        "storagePath",
+        "downloadUrl",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Non-PII user summary profile keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-only private user PII and default UPI details."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator lookup documents."
+    },
+    "/qrPayments/{qrId}": {
+      "schema": { "$ref": "#/entities/QrPaymentRecord" },
+      "description": "10-minute timed UPI QR payment records saved in the forgexpay database."
+    },
+    "/paymentRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/PaymentLedgerRecord" },
+      "description": "Persisted financial and operational records in the forgexpay database."
+    },
+    "/storageFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/StorageFileRecord" },
+      "description": "Metadata records for documents uploaded to Firebase Storage under forgexpay/."
+    }
+  }
+}

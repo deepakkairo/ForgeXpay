@@ -1,4 +1,5 @@
-import { Router, Response } from 'express';
+import crypto from 'crypto';
+import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { eq, desc, and, sql, inArray, or } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -27,13 +28,16 @@ import {
   systemSettings,
 } from '../db/schema.ts';
 import {
-  AuthRequest,
-  RoleCode,
+  type AuthRequest,
+  type AuthenticatedUser,
+  type RoleCode,
   requireUserAuth,
   requireRoles,
   requireAuthOrApiKey,
   requireSecurityConfirmation,
   rateLimit,
+  ensureUserRoles,
+  buildAuthenticatedUser,
 } from './auth.ts';
 import {
   encryptSensitive,
@@ -59,6 +63,9 @@ import {
   verifyDocumentDownloadToken,
   sha256Hex,
   isProductionEncryptionKeyConfigured,
+  hashPassword,
+  verifyPassword,
+  createUserSessionToken,
 } from './crypto.ts';
 import {
   buildUpiUri,
@@ -68,7 +75,7 @@ import {
 } from './upi.ts';
 import {
   assertValidPaymentTransition,
-  PaymentAttemptStatus,
+  type PaymentAttemptStatus,
 } from './stateMachine.ts';
 import { confirmPaymentVerification } from './verificationService.ts';
 import {
@@ -128,42 +135,208 @@ apiRouter.get('/health', async (_req, res: Response) => {
   }
 });
 
+async function buildProfilePayload(user: AuthenticatedUser) {
+  const unreadRows = await db
+    .select({ count: sql<string>`COUNT(*)` })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.isRead, false),
+        or(
+          eq(notifications.recipientUserId, user.id),
+          user.roles.length > 0 ? inArray(notifications.recipientRole, user.roles) : sql`false`
+        )
+      )
+    );
+
+  const activeAccount = await db
+    .select({
+      id: receivingAccounts.id,
+      accountCode: receivingAccounts.accountCode,
+      upiId: receivingAccounts.upiId,
+      displayPayeeName: receivingAccounts.displayPayeeName,
+      manualCheckAttested: receivingAccounts.manualCheckAttested,
+    })
+    .from(receivingAccounts)
+    .where(eq(receivingAccounts.isActive, true))
+    .limit(1);
+
+  return {
+    user,
+    unreadNotifications: Number(unreadRows[0]?.count || 0),
+    activeReceivingConfigured: activeAccount.length > 0,
+    activeReceivingSummary: user.roles.some((r) => r === 'SUPER_ADMIN' || r === 'FINANCE_ADMIN')
+      ? activeAccount[0] || null
+      : null,
+  };
+}
+
+apiRouter.post(
+  '/auth/signup',
+  rateLimit(15 * 60 * 1000, 20),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const schema = z.object({
+        displayName: z
+          .string()
+          .trim()
+          .min(2, 'Enter your full name (at least 2 characters).')
+          .max(120),
+        email: z
+          .string()
+          .trim()
+          .email('Enter a valid email address.')
+          .max(160),
+        password: z
+          .string()
+          .min(6, 'Password must be at least 6 characters long.')
+          .max(128),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Please check your registration details.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      await ensureSystemBootstrapped();
+
+      const normalizedEmail = parsed.data.email.toLowerCase();
+      const [existing] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, normalizedEmail))
+        .limit(1);
+
+      if (existing) {
+        return res.status(409).json({
+          error: existing.passwordHash
+            ? 'An account with this email address already exists. Try signing in instead.'
+            : 'An account with this email already exists via Google Sign-In. Click Continue with Google to sign in.',
+          code: 'EMAIL_EXISTS',
+        });
+      }
+
+      const uid = `fxu_${crypto.randomUUID().replace(/-/g, '')}`;
+      const passwordHash = hashPassword(parsed.data.password);
+      const inserted = await db
+        .insert(users)
+        .values({
+          uid,
+          email: normalizedEmail,
+          displayName: parsed.data.displayName,
+          photoUrl: null,
+          passwordHash,
+          status: 'ACTIVE',
+          updatedAt: new Date(),
+        })
+        .returning();
+
+      const dbUser = inserted[0];
+      const assignedRoles = await ensureUserRoles(dbUser.id);
+      const authUser = buildAuthenticatedUser(dbUser, assignedRoles);
+      const token = createUserSessionToken(authUser.id, authUser.uid);
+
+      await recordAuditLog({
+        actorUserId: authUser.id,
+        actorEmail: authUser.email,
+        actorRole: authUser.roles.join(','),
+        action: 'USER_SIGNUP',
+        resourceType: 'USER',
+        resourceId: authUser.id,
+        newState: { roles: authUser.roles, method: 'EMAIL_PASSWORD' },
+        ipAddress: req.ip || '',
+        userAgent: req.headers['user-agent'] || '',
+      });
+
+      const payload = await buildProfilePayload(authUser);
+      res.status(201).json({ token, ...payload });
+    } catch (err) {
+      console.error('POST /auth/signup failed:', err);
+      res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
+    }
+  }
+);
+
+apiRouter.post(
+  '/auth/signin',
+  rateLimit(15 * 60 * 1000, 30),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const schema = z.object({
+        email: z.string().trim().email('Enter a valid email address.').max(160),
+        password: z.string().min(1, 'Enter your password to sign in.').max(128),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Enter a valid email and password.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      await ensureSystemBootstrapped();
+
+      const normalizedEmail = parsed.data.email.toLowerCase();
+      const [dbUser] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, normalizedEmail))
+        .limit(1);
+
+      if (!dbUser || !dbUser.passwordHash || !verifyPassword(parsed.data.password, dbUser.passwordHash)) {
+        await recordAuditLog({
+          actorEmail: normalizedEmail,
+          actorRole: 'ANONYMOUS',
+          action: 'USER_SIGNIN_FAILED',
+          resourceType: 'USER',
+          resourceId: normalizedEmail,
+          ipAddress: req.ip || '',
+          userAgent: req.headers['user-agent'] || '',
+          status: 'DENIED',
+        });
+        return res.status(401).json({
+          error: 'The email address or password you entered is incorrect.',
+          code: 'INVALID_CREDENTIALS',
+        });
+      }
+
+      if (dbUser.status !== 'ACTIVE') {
+        return res.status(403).json({
+          error: 'This workspace account is currently disabled.',
+          code: 'ACCOUNT_DISABLED',
+        });
+      }
+
+      const assignedRoles = await ensureUserRoles(dbUser.id);
+      const authUser = buildAuthenticatedUser(dbUser, assignedRoles);
+      const token = createUserSessionToken(authUser.id, authUser.uid);
+
+      await recordAuditLog({
+        actorUserId: authUser.id,
+        actorEmail: authUser.email,
+        actorRole: authUser.roles.join(','),
+        action: 'USER_SIGNIN',
+        resourceType: 'USER',
+        resourceId: authUser.id,
+        ipAddress: req.ip || '',
+        userAgent: req.headers['user-agent'] || '',
+      });
+
+      const payload = await buildProfilePayload(authUser);
+      res.json({ token, ...payload });
+    } catch (err) {
+      console.error('POST /auth/signin failed:', err);
+      res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+    }
+  }
+);
+
 apiRouter.get('/me', requireUserAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const user = req.authUser!;
-    const unreadRows = await db
-      .select({ count: sql<string>`COUNT(*)` })
-      .from(notifications)
-      .where(
-        and(
-          eq(notifications.isRead, false),
-          or(
-            eq(notifications.recipientUserId, user.id),
-            user.roles.length > 0 ? inArray(notifications.recipientRole, user.roles) : sql`false`
-          )
-        )
-      );
-
-    const activeAccount = await db
-      .select({
-        id: receivingAccounts.id,
-        accountCode: receivingAccounts.accountCode,
-        upiId: receivingAccounts.upiId,
-        displayPayeeName: receivingAccounts.displayPayeeName,
-        manualCheckAttested: receivingAccounts.manualCheckAttested,
-      })
-      .from(receivingAccounts)
-      .where(eq(receivingAccounts.isActive, true))
-      .limit(1);
-
-    res.json({
-      user,
-      unreadNotifications: Number(unreadRows[0]?.count || 0),
-      activeReceivingConfigured: activeAccount.length > 0,
-      activeReceivingSummary: user.roles.some((r) => r === 'SUPER_ADMIN' || r === 'FINANCE_ADMIN')
-        ? activeAccount[0] || null
-        : null,
-    });
+    const payload = await buildProfilePayload(req.authUser!);
+    res.json(payload);
   } catch (err) {
     console.error('GET /me failed:', err);
     res.status(500).json({ error: 'Unable to load profile.' });
@@ -1677,7 +1850,7 @@ apiRouter.post(
         qrExpiryMinutes?: number;
         dualApprovalThresholdPaise?: number;
       };
-      const expiryMinutes = Number(policy.qrExpiryMinutes || 30);
+      const expiryMinutes = Number(policy.qrExpiryMinutes || 10);
       const dualThreshold = Number(policy.dualApprovalThresholdPaise || 5000000);
 
       const paymentRef = generatePaymentRef();

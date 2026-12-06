@@ -83,6 +83,81 @@ function getReceiptSigningSecret(): string {
   );
 }
 
+// Session signing secret: uses SESSION_SIGNING_SECRET env var when configured,
+// with a per-process CSPRNG fallback in memory.
+const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionSigningSecret(): string {
+  return process.env.SESSION_SIGNING_SECRET?.trim() || EPHEMERAL_SESSION_SECRET;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function createUserSessionToken(
+  userId: string,
+  uid: string,
+  ttlSeconds = 7 * 24 * 60 * 60
+): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const payload = Buffer.from(
+    JSON.stringify({ typ: 'fx_session', userId, uid, exp })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifyUserSessionToken(
+  token: string
+): { userId: string; uid: string } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      typ?: string;
+      userId?: string;
+      uid?: string;
+      exp?: number;
+    };
+    if (data.typ !== 'fx_session' || !data.userId || !data.uid || !data.exp) return null;
+    if (Date.now() / 1000 > data.exp) return null;
+    return { userId: data.userId, uid: data.uid };
+  } catch {
+    return null;
+  }
+}
+
 export function createDocumentDownloadToken(
   docType: 'receipt' | 'invoice',
   resourceId: string,

@@ -1,0 +1,361 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Global Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'deepakkairoy7gmska@gmail.com'
+      );
+    }
+
+    // Entity Validation Blueprints (No existing() or diff() inside validators)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role is string && data.role in ['SUPER_ADMIN', 'FINANCE_ADMIN', 'ADMIN_HQ', 'EMPLOYEE', 'CLIENT']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'businessName', 'defaultVpa', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && (!('businessName' in data) || (data.businessName is string && data.businessName.size() <= 120))
+        && (!('defaultVpa' in data) || (data.defaultVpa is string && data.defaultVpa.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQrPayment(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'transactionId',
+          'vpa',
+          'payeeName',
+          'amountPaise',
+          'amountRupees',
+          'upiUri',
+          'validityMinutes',
+          'status',
+          'expiresAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'transactionId',
+          'vpa',
+          'payeeName',
+          'amountPaise',
+          'amountRupees',
+          'note',
+          'upiUri',
+          'validityMinutes',
+          'status',
+          'reportedUtr',
+          'expiresAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.transactionId is string && data.transactionId.size() >= 4 && data.transactionId.size() <= 64
+        && data.transactionId.matches('^[A-Za-z0-9._\\-]+$')
+        && data.vpa is string && data.vpa.size() >= 3 && data.vpa.size() <= 120
+        && data.payeeName is string && data.payeeName.size() >= 1 && data.payeeName.size() <= 120
+        && data.amountPaise is int && data.amountPaise > 0 && data.amountPaise <= 1000000000
+        && data.amountRupees is string && data.amountRupees.size() >= 1 && data.amountRupees.size() <= 20
+        && (!('note' in data) || (data.note is string && data.note.size() <= 120))
+        && data.upiUri is string && data.upiUri.size() >= 10 && data.upiUri.size() <= 512
+        && data.validityMinutes is int && data.validityMinutes >= 1 && data.validityMinutes <= 1440
+        && data.status is string && data.status in ['ACTIVE', 'PAID_REPORTED', 'VERIFIED', 'EXPIRED', 'CANCELLED']
+        && (!('reportedUtr' in data) || (data.reportedUtr is string && data.reportedUtr.size() <= 64))
+        && data.expiresAtMs is int && data.expiresAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentRecord(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'recordType',
+          'referenceCode',
+          'title',
+          'amountPaise',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'recordType',
+          'referenceCode',
+          'title',
+          'counterpartyName',
+          'amountPaise',
+          'status',
+          'notes',
+          'attachmentUrl',
+          'attachmentPath',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.recordType is string && data.recordType in [
+          'CUSTOMER',
+          'PROJECT',
+          'INVOICE',
+          'PAYMENT_REQUEST',
+          'PAYMENT_ATTEMPT',
+          'RECEIPT',
+          'DISPUTE',
+          'BANK_ACCOUNT',
+          'NOTE'
+        ]
+        && data.referenceCode is string && data.referenceCode.size() >= 2 && data.referenceCode.size() <= 80
+        && data.referenceCode.matches('^[A-Za-z0-9._\\-]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!('counterpartyName' in data) || (data.counterpartyName is string && data.counterpartyName.size() <= 120))
+        && data.amountPaise is int && data.amountPaise >= 0 && data.amountPaise <= 1000000000
+        && data.status is string && data.status in ['DRAFT', 'ACTIVE', 'PENDING', 'VERIFIED', 'SETTLED', 'EXPIRED', 'DISPUTED', 'ARCHIVED']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 1024))
+        && (!('attachmentPath' in data) || (data.attachmentPath is string && data.attachmentPath.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStorageFile(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'category',
+          'fileName',
+          'contentType',
+          'sizeBytes',
+          'storagePath',
+          'downloadUrl',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'category',
+          'fileName',
+          'contentType',
+          'sizeBytes',
+          'storagePath',
+          'downloadUrl',
+          'relatedRef',
+          'createdAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.category is string && data.category in ['RECEIPT', 'PAYMENT_PROOF', 'BANK_STATEMENT', 'INVOICE_PDF', 'DOCUMENT']
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 180
+        && data.contentType is string && data.contentType.size() >= 1 && data.contentType.size() <= 120
+        && data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 26214400
+        && data.storagePath is string && data.storagePath.size() >= 5 && data.storagePath.size() <= 512
+        && data.downloadUrl is string && data.downloadUrl.size() >= 10 && data.downloadUrl.size() <= 1024
+        && (!('relatedRef' in data) || (data.relatedRef is string && data.relatedRef.size() <= 80))
+        && data.createdAt is timestamp;
+    }
+
+    // Connection test probe path (read-only single doc for boot validation)
+    match /test/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // Trusted Admin Registry
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidId(adminId) && (adminId == request.auth.uid || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Non-PII User Profiles
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (userId == request.auth.uid || isAdmin());
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().role == 'CLIENT' || isAdmin());
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            userId == request.auth.uid &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      // Isolated Private PII Subcollection (Master Gate via parent /users/{userId})
+      match /private/{docId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(docId)
+          && (userId == request.auth.uid || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && userId == request.auth.uid
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() || (
+              userId == request.auth.uid &&
+              get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['email', 'businessName', 'defaultVpa', 'updatedAt'])
+            )
+          );
+        allow delete: if false;
+      }
+    }
+
+    // 10-Minute Timed UPI QR Payments
+    match /qrPayments/{qrId} {
+      allow get: if isSignedIn() && isValidId(qrId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(qrId)
+        && isValidQrPayment(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().status == 'ACTIVE'
+        && incoming().validityMinutes == 10
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(qrId)
+        && isValidQrPayment(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().transactionId == existing().transactionId
+        && incoming().amountPaise == existing().amountPaise
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid &&
+            existing().status != 'VERIFIED' &&
+            existing().status != 'EXPIRED' &&
+            (
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reportedUtr', 'updatedAt']) &&
+                incoming().status == 'PAID_REPORTED'
+              ) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                incoming().status in ['EXPIRED', 'CANCELLED']
+              )
+            )
+          )
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(qrId)
+        && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // ForgexPay Ledger & Operational Records
+    match /paymentRecords/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidPaymentRecord(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidPaymentRecord(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().recordType == existing().recordType
+        && incoming().referenceCode == existing().referenceCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid &&
+            existing().status != 'VERIFIED' &&
+            existing().status != 'SETTLED' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'counterpartyName',
+              'amountPaise',
+              'status',
+              'notes',
+              'attachmentUrl',
+              'attachmentPath',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(recordId)
+        && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // Firebase Storage File Metadata Index
+    match /storageFiles/{fileId} {
+      allow get: if isSignedIn() && isValidId(fileId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(fileId)
+        && isValidStorageFile(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(fileId)
+        && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+  }
+}

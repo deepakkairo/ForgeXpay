@@ -14,7 +14,7 @@ import {
 } from '../db/schema.ts';
 import {
   assertValidPaymentTransition,
-  PaymentAttemptStatus,
+  type PaymentAttemptStatus,
 } from './stateMachine.ts';
 import {
   generateLedgerRef,

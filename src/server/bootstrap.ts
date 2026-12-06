@@ -88,7 +88,7 @@ export function ensureSystemBootstrapped(): Promise<void> {
           key: 'payment_policy',
           valueJson: {
             dualApprovalThresholdPaise: Number(process.env.DUAL_APPROVAL_THRESHOLD_PAISE || 5000000),
-            qrExpiryMinutes: 30,
+            qrExpiryMinutes: 10,
             maxDisputesPerAttempt: 2,
           },
         })

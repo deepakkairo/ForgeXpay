@@ -895,7 +895,7 @@ export function SecuritySettingsPage() {
   });
   const [policy, setPolicy] = useState({
     dualApprovalRupees: '50000',
-    qrExpiryMinutes: 30,
+    qrExpiryMinutes: 10,
     maxDisputesPerAttempt: 2,
   });
   const [mfaSetup, setMfaSetup] = useState<{ secret: string; qrDataUrl: string } | null>(null);

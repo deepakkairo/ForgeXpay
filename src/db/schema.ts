@@ -20,6 +20,7 @@ export const users = pgTable(
     email: text('email').notNull().unique(),
     displayName: text('display_name').notNull(),
     photoUrl: text('photo_url'),
+    passwordHash: text('password_hash'),
     mfaEnabled: boolean('mfa_enabled').default(false).notNull(),
     mfaSecretEnc: text('mfa_secret_enc'),
     lastReauthAt: timestamp('last_reauth_at', { withTimezone: true }),

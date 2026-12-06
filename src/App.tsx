@@ -29,6 +29,8 @@ import {
   EmployeeHqPage,
 } from './pages/ClientEmployeePortalsPage.tsx';
 import { MerchantConsolePage } from './pages/MerchantConsolePage.tsx';
+import { FirebaseVaultPage } from './pages/FirebaseVaultPage.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 
 function AuthenticatedWorkspace() {
   const { profile, isSandboxSession, loading } = useAuth();
@@ -94,6 +96,8 @@ function AuthenticatedWorkspace() {
         return <SecuritySettingsPage />;
       case 'system-health':
         return <SystemHealthPage />;
+      case 'firebase-vault':
+        return <FirebaseVaultPage />;
       case 'merchant-console':
         return <MerchantConsolePage />;
       case 'client-portal':
@@ -114,10 +118,12 @@ function AuthenticatedWorkspace() {
 
 export default function App() {
   return (
-    <ThemeProvider>
-      <AuthProvider>
-        <AuthenticatedWorkspace />
-      </AuthProvider>
-    </ThemeProvider>
+    <ErrorBoundary>
+      <ThemeProvider>
+        <AuthProvider>
+          <AuthenticatedWorkspace />
+        </AuthProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   );
 }

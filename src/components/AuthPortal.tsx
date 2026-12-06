@@ -115,7 +115,7 @@ export function AuthPortal() {
     WORKSPACE_PILLARS.find((p) => p.id === activePillarId) || WORKSPACE_PILLARS[0];
 
   // Password validation rules for Sign Up
-  const hasMinLength = password.length >= 8;
+  const hasMinLength = password.length >= 6;
   const hasMixedCase = /[a-z]/.test(password) && /[A-Z]/.test(password);
   const hasNumberOrSymbol = /[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(password);
   const passwordsMatch = confirmPassword.length > 0 && password === confirmPassword;
@@ -172,10 +172,8 @@ export function AuthPortal() {
         setLocalError('Enter your full name (at least 2 characters).');
         return;
       }
-      if (!hasMinLength || !hasMixedCase || !hasNumberOrSymbol) {
-        setLocalError(
-          'Password must be at least 8 characters and include uppercase, lowercase, and a number or symbol.'
-        );
+      if (!hasMinLength) {
+        setLocalError('Password must be at least 6 characters long.');
         return;
       }
       if (password !== confirmPassword) {
@@ -542,7 +540,7 @@ export function AuthPortal() {
                     {/* Password Strength Requirements */}
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5 text-[11px]">
                       {[
-                        { ok: hasMinLength, label: '8+ characters' },
+                        { ok: hasMinLength, label: '6+ chars (required)' },
                         { ok: hasMixedCase, label: 'Upper & lowercase' },
                         { ok: hasNumberOrSymbol, label: 'Number or symbol' },
                       ].map((rule) => (

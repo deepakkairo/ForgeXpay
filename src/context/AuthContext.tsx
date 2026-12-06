@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -10,7 +10,8 @@ import {
   User as FirebaseUser,
 } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
-import { apiRequest } from '../lib/api.ts';
+import { syncUserToForgexpay } from '../lib/forgexpay.ts';
+import { apiRequest, getAppSessionToken, setAppSessionToken } from '../lib/api.ts';
 
 export type RoleCode = 'SUPER_ADMIN' | 'FINANCE_ADMIN' | 'ADMIN_HQ' | 'EMPLOYEE' | 'CLIENT';
 
@@ -42,6 +43,17 @@ export interface MerchantMeta {
   isSandbox?: boolean;
 }
 
+interface BackendProfilePayload {
+  user: ProfileUser;
+  unreadNotifications: number;
+  activeReceivingConfigured: boolean;
+  activeReceivingSummary?: ActiveReceivingSummary | null;
+}
+
+interface SessionAuthPayload extends BackendProfilePayload {
+  token: string;
+}
+
 interface AuthContextValue {
   firebaseUser: FirebaseUser | null;
   profile: ProfileUser | null;
@@ -65,11 +77,14 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function getFirebaseErrorCode(err: unknown): string {
+  return typeof err === 'object' && err !== null && 'code' in err
+    ? String((err as { code?: unknown }).code)
+    : '';
+}
+
 function formatFirebaseAuthError(err: unknown): string {
-  const code =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? String((err as { code?: unknown }).code)
-      : '';
+  const code = getFirebaseErrorCode(err);
 
   switch (code) {
     case 'auth/invalid-credential':
@@ -88,8 +103,16 @@ function formatFirebaseAuthError(err: unknown): string {
       return 'Google sign-in window was closed before completing authentication.';
     case 'auth/popup-blocked':
       return 'Your browser blocked the sign-in popup. Allow popups for this site and try again.';
+    case 'auth/unauthorized-domain': {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      return `Google sign-in is not yet authorized for "${host}". Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains, or sign in with your email and password below.`;
+    }
+    case 'auth/account-exists-with-different-credential':
+      return 'An account with this email already exists using a different sign-in method.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled.';
     case 'auth/operation-not-allowed':
-      return 'Email/password sign-in is not enabled in this Firebase project. Try Google sign-in or enable Email/Password in Firebase Console.';
+      return 'Firebase Email/Password sign-in is disabled in Firebase Console. Sign in via workspace email/password or Google.';
     case 'auth/network-request-failed':
       return 'Network connection failed while contacting the authentication service.';
     default:
@@ -108,35 +131,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     useState<ActiveReceivingSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const signingUpRef = useRef(false);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
 
+  const applyProfilePayload = useCallback((data: BackendProfilePayload) => {
+    setProfile(data.user);
+    setIsSandboxSession(false);
+    setMerchantMeta(null);
+    setUnreadNotifications(data.unreadNotifications);
+    setActiveReceivingConfigured(data.activeReceivingConfigured);
+    setActiveReceivingSummary(data.activeReceivingSummary ?? null);
+    setAuthError(null);
+  }, []);
+
   const loadBackendProfile = useCallback(async () => {
     try {
-      const data = await apiRequest<{
-        user: ProfileUser;
-        unreadNotifications: number;
-        activeReceivingConfigured: boolean;
-        activeReceivingSummary?: ActiveReceivingSummary | null;
-      }>('/me');
-      setProfile(data.user);
-      setIsSandboxSession(false);
-      setUnreadNotifications(data.unreadNotifications);
-      setActiveReceivingConfigured(data.activeReceivingConfigured);
-      setActiveReceivingSummary(data.activeReceivingSummary ?? null);
-      setAuthError(null);
+      const data = await apiRequest<BackendProfilePayload>('/me');
+      applyProfilePayload(data);
     } catch (err) {
       console.error('Failed to sync profile:', err);
       setAuthError(err instanceof Error ? err.message : 'Unable to load session profile.');
     }
-  }, []);
+  }, [applyProfilePayload]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       if (fbUser) {
+        setAppSessionToken(null);
+        if (signingUpRef.current) {
+          setLoading(false);
+          return;
+        }
+        if (fbUser.emailVerified) {
+          void syncUserToForgexpay(fbUser).catch((err) => {
+            console.warn('ForgexPay Firestore profile sync warning:', err);
+          });
+        }
         await loadBackendProfile();
-      } else {
+      } else if (!getAppSessionToken()) {
         setProfile(null);
         setIsSandboxSession(false);
         setMerchantMeta(null);
@@ -150,6 +184,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signInWithGoogle = async () => {
     setAuthError(null);
+    setAppSessionToken(null);
     try {
       await signInWithPopup(auth, googleAuthProvider);
     } catch (err: unknown) {
@@ -159,11 +194,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signInWithEmail = async (email: string, password: string): Promise<boolean> => {
     setAuthError(null);
+    const trimmedEmail = email.trim();
     try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
+      await signInWithEmailAndPassword(auth, trimmedEmail, password);
       return true;
-    } catch (err: unknown) {
-      setAuthError(formatFirebaseAuthError(err));
+    } catch (firebaseErr: unknown) {
+      const code = getFirebaseErrorCode(firebaseErr);
+      if (
+        code === 'auth/operation-not-allowed' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/invalid-credential'
+      ) {
+        try {
+          const res = await apiRequest<SessionAuthPayload>('/auth/signin', {
+            method: 'POST',
+            body: { email: trimmedEmail, password },
+          });
+          setAppSessionToken(res.token);
+          applyProfilePayload(res);
+          return true;
+        } catch (backendErr: unknown) {
+          if (code === 'auth/operation-not-allowed') {
+            setAuthError(
+              backendErr instanceof Error
+                ? backendErr.message
+                : 'The email address or password you entered is incorrect.'
+            );
+            return false;
+          }
+        }
+      }
+      setAuthError(formatFirebaseAuthError(firebaseErr));
       return false;
     }
   };
@@ -174,18 +235,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     password: string
   ): Promise<boolean> => {
     setAuthError(null);
+    const trimmedName = displayName.trim();
+    const trimmedEmail = email.trim();
+    signingUpRef.current = true;
     try {
-      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-      const trimmedName = displayName.trim();
+      const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
       if (trimmedName) {
         await updateProfile(cred.user, { displayName: trimmedName });
         await cred.user.reload();
+        await cred.user.getIdToken(true);
       }
       await loadBackendProfile();
       return true;
-    } catch (err: unknown) {
-      setAuthError(formatFirebaseAuthError(err));
+    } catch (firebaseErr: unknown) {
+      const code = getFirebaseErrorCode(firebaseErr);
+      if (code === 'auth/operation-not-allowed') {
+        try {
+          const res = await apiRequest<SessionAuthPayload>('/auth/signup', {
+            method: 'POST',
+            body: { displayName: trimmedName, email: trimmedEmail, password },
+          });
+          setAppSessionToken(res.token);
+          applyProfilePayload(res);
+          return true;
+        } catch (backendErr: unknown) {
+          setAuthError(
+            backendErr instanceof Error
+              ? backendErr.message
+              : 'Unable to create your workspace account.'
+          );
+          return false;
+        }
+      }
+      setAuthError(formatFirebaseAuthError(firebaseErr));
       return false;
+    } finally {
+      signingUpRef.current = false;
     }
   };
 
@@ -195,6 +280,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await sendPasswordResetEmail(auth, email.trim());
       return true;
     } catch (err: unknown) {
+      if (getFirebaseErrorCode(err) === 'auth/operation-not-allowed') {
+        setAuthError(
+          'Password reset emails require Email/Password sign-in to be enabled in Firebase Console, or you can sign in with Google or register a new email account.'
+        );
+        return false;
+      }
       setAuthError(formatFirebaseAuthError(err));
       return false;
     }
@@ -217,12 +308,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = async () => {
+    setAppSessionToken(null);
     if (firebaseUser) {
       await signOut(auth);
     }
     setProfile(null);
     setIsSandboxSession(false);
     setMerchantMeta(null);
+    setUnreadNotifications(0);
+    setActiveReceivingConfigured(false);
     setActiveReceivingSummary(null);
   };
 

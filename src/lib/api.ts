@@ -1,5 +1,15 @@
 import { auth } from './firebase.ts';
 
+let appSessionToken: string | null = null;
+
+export function setAppSessionToken(token: string | null): void {
+  appSessionToken = token;
+}
+
+export function getAppSessionToken(): string | null {
+  return appSessionToken;
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -27,6 +37,8 @@ export async function apiRequest<T = unknown>(
   if (user) {
     const token = await user.getIdToken();
     headers.Authorization = `Bearer ${token}`;
+  } else if (appSessionToken) {
+    headers.Authorization = `Bearer ${appSessionToken}`;
   }
 
   const res = await fetch(`/api/v1${path}`, {

@@ -1,3 +1,5 @@
+import express from 'express';
+import http from 'http';
 import { describe, it, expect } from 'vitest';
 import {
   encryptSensitive,
@@ -15,7 +17,12 @@ import {
   validateBankAccountNumber,
   generatePaymentRef,
   generateCustomerRef,
+  hashPassword,
+  verifyPassword,
+  createUserSessionToken,
+  verifyUserSessionToken,
 } from '../crypto.ts';
+import { apiRouter } from '../routes.ts';
 import {
   buildUpiUri,
   paiseToInrAmountString,
@@ -96,6 +103,105 @@ describe('ForgeX 4XPay — Cryptographic Security & Masking', () => {
     });
     expect(verifyDocumentDownloadToken(token, 'invoice')).toBeNull();
     expect(verifyDocumentDownloadToken(`${token}x`, 'receipt')).toBeNull();
+  });
+
+  it('hashes and verifies passwords with unique salts and signs user session tokens', () => {
+    const h1 = hashPassword('MySecretPass123');
+    const h2 = hashPassword('MySecretPass123');
+    expect(h1).not.toBe(h2);
+    expect(verifyPassword('MySecretPass123', h1)).toBe(true);
+    expect(verifyPassword('WrongPass', h1)).toBe(false);
+
+    const sessionToken = createUserSessionToken('user-uuid-1', 'fxu_abc', 120);
+    expect(verifyUserSessionToken(sessionToken)).toEqual({
+      userId: 'user-uuid-1',
+      uid: 'fxu_abc',
+    });
+    expect(verifyUserSessionToken(`${sessionToken}tampered`)).toBeNull();
+  });
+});
+
+describe('ForgeX 4XPay — Email/Password Sign-Up & Sign-In Routes', () => {
+  it('registers a user, rejects duplicate emails, authenticates valid credentials, and validates /me', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v1', apiRouter);
+
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}/api/v1`;
+      const uniqueEmail = `test.${Date.now()}@forgex.example`;
+
+      // 1. Sign Up
+      const signupRes = await fetch(`${base}/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'Alex Morgan',
+          email: uniqueEmail,
+          password: 'securepass123',
+        }),
+      });
+      const signupBody = (await signupRes.json()) as any;
+      expect(signupRes.status).toBe(201);
+      expect(signupBody.token).toBeTruthy();
+      expect(signupBody.user.email).toBe(uniqueEmail);
+      expect(signupBody.user.displayName).toBe('Alex Morgan');
+      expect(signupBody.user.passwordHash).toBeUndefined();
+      expect(signupBody.user.roles.length).toBeGreaterThan(0);
+
+      // 2. Duplicate Sign Up -> 409
+      const dupRes = await fetch(`${base}/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'Alex Morgan',
+          email: uniqueEmail,
+          password: 'securepass123',
+        }),
+      });
+      expect(dupRes.status).toBe(409);
+
+      // 3. Sign In with wrong password -> 401
+      const badPassRes = await fetch(`${base}/auth/signin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: uniqueEmail,
+          password: 'wrongpassword',
+        }),
+      });
+      expect(badPassRes.status).toBe(401);
+
+      // 4. Sign In with valid credentials -> 200
+      const signinRes = await fetch(`${base}/auth/signin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: uniqueEmail,
+          password: 'securepass123',
+        }),
+      });
+      const signinBody = (await signinRes.json()) as any;
+      expect(signinRes.status).toBe(200);
+      expect(signinBody.token).toBeTruthy();
+      expect(signinBody.user.email).toBe(uniqueEmail);
+      expect(signinBody.user.passwordHash).toBeUndefined();
+
+      // 5. Authenticated /me with Bearer session token
+      const meRes = await fetch(`${base}/me`, {
+        headers: { Authorization: `Bearer ${signinBody.token}` },
+      });
+      const meBody = (await meRes.json()) as any;
+      expect(meRes.status).toBe(200);
+      expect(meBody.user.email).toBe(uniqueEmail);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 
