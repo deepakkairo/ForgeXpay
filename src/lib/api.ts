@@ -47,6 +47,15 @@ export async function apiRequest<T = unknown>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    throw new ApiError(
+      'Backend API endpoint is unavailable on this static hosting environment.',
+      res.status === 200 ? 404 : res.status,
+      'STATIC_HOST_NO_API'
+    );
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new ApiError(

@@ -11,7 +11,7 @@ import {
 } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import { syncUserToForgexpay } from '../lib/forgexpay.ts';
-import { apiRequest, getAppSessionToken, setAppSessionToken } from '../lib/api.ts';
+import { ApiError, apiRequest, getAppSessionToken, setAppSessionToken } from '../lib/api.ts';
 
 export type RoleCode = 'SUPER_ADMIN' | 'FINANCE_ADMIN' | 'ADMIN_HQ' | 'EMPLOYEE' | 'CLIENT';
 
@@ -145,15 +145,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
   }, []);
 
-  const loadBackendProfile = useCallback(async () => {
-    try {
-      const data = await apiRequest<BackendProfilePayload>('/me');
-      applyProfilePayload(data);
-    } catch (err) {
-      console.error('Failed to sync profile:', err);
-      setAuthError(err instanceof Error ? err.message : 'Unable to load session profile.');
-    }
-  }, [applyProfilePayload]);
+  const loadBackendProfile = useCallback(
+    async (fbUserOverride?: FirebaseUser | null) => {
+      try {
+        const data = await apiRequest<BackendProfilePayload>('/me');
+        applyProfilePayload(data);
+      } catch (err) {
+        const currentFb = fbUserOverride ?? auth.currentUser;
+        if (
+          currentFb &&
+          err instanceof ApiError &&
+          (err.code === 'STATIC_HOST_NO_API' || err.status === 404)
+        ) {
+          const email = (currentFb.email || '').trim().toLowerCase();
+          const isPrimaryAdmin = Boolean(
+            currentFb.emailVerified && email === 'deepakkairoy7gmska@gmail.com'
+          );
+          applyProfilePayload({
+            user: {
+              id: `fb_${currentFb.uid}`,
+              uid: currentFb.uid,
+              email,
+              displayName: currentFb.displayName || email.split('@')[0] || 'User',
+              photoUrl: currentFb.photoURL || null,
+              roles: isPrimaryAdmin ? ['SUPER_ADMIN'] : ['CLIENT'],
+              mfaEnabled: false,
+              lastReauthAt: null,
+            },
+            unreadNotifications: 0,
+            activeReceivingConfigured: false,
+            activeReceivingSummary: null,
+          });
+          return;
+        }
+        console.error('Failed to sync profile:', err);
+        setAuthError(err instanceof Error ? err.message : 'Unable to load session profile.');
+      }
+    },
+    [applyProfilePayload]
+  );
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
@@ -169,7 +199,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             console.warn('ForgexPay Firestore profile sync warning:', err);
           });
         }
-        await loadBackendProfile();
+        await loadBackendProfile(fbUser);
       } else if (!getAppSessionToken()) {
         setProfile(null);
         setIsSandboxSession(false);
@@ -214,6 +244,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           applyProfilePayload(res);
           return true;
         } catch (backendErr: unknown) {
+          if (
+            backendErr instanceof ApiError &&
+            (backendErr.code === 'STATIC_HOST_NO_API' || backendErr.status === 404)
+          ) {
+            setAuthError(
+              'Email/password backend sign-in requires the API server (Vercel, Cloudflare Pages Functions, or Node server). Use Google Sign-In on pure static hosts.'
+            );
+            return false;
+          }
           if (code === 'auth/operation-not-allowed') {
             setAuthError(
               backendErr instanceof Error
@@ -245,7 +284,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await cred.user.reload();
         await cred.user.getIdToken(true);
       }
-      await loadBackendProfile();
+      await loadBackendProfile(cred.user);
       return true;
     } catch (firebaseErr: unknown) {
       const code = getFirebaseErrorCode(firebaseErr);
@@ -259,6 +298,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           applyProfilePayload(res);
           return true;
         } catch (backendErr: unknown) {
+          if (
+            backendErr instanceof ApiError &&
+            (backendErr.code === 'STATIC_HOST_NO_API' || backendErr.status === 404)
+          ) {
+            setAuthError(
+              'Email/password registration requires the API server (Vercel, Cloudflare Pages Functions, or Node server). Use Google Sign-In on pure static hosts.'
+            );
+            return false;
+          }
           setAuthError(
             backendErr instanceof Error
               ? backendErr.message
